@@ -1,6 +1,9 @@
 import * as THREE from 'https://unpkg.com/three@0.152.2/build/three.module.js';
 import * as CANNON from 'https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js';
 
+// Initialize WebsimSocket for multiplayer
+const room = new WebsimSocket();
+
 // Initialize Three.js scene, camera, renderer, and lights
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xdddddd);
@@ -154,22 +157,84 @@ function createCylinder(radius, height, position) {
   return { mesh: cylinderMesh, body: cylinderBody };
 }
 
+// Multiplayer object management
+const objects = new Map(); 
+let nextObjectId = 0;
+
+// Function to create a new physics object and broadcast it
+function createNetworkedObject(type, params, position, material, velocity) {
+  const objectId = `${room.party.client.id}_${nextObjectId++}`;
+  
+  let object;
+  switch (type) {
+    case 'sphere':
+      object = createSphere(params.radius, position, material);
+      break;
+    case 'box':
+      object = createBox(params, position, material);
+      break;
+    case 'cylinder':
+      object = createCylinder(params.radius, params.height, position);
+      break;
+  }
+
+  if (velocity) {
+    object.body.velocity.copy(velocity);
+  }
+
+  objects.set(objectId, object);
+
+  // Broadcast object creation
+  room.send({
+    type: 'createObject',
+    objectId,
+    objectType: type,
+    params,
+    position: position.toArray(),
+    materialType: material?.name || 'default',
+    velocity: velocity?.toArray(),
+    username: room.party.client.username
+  });
+
+  return object;
+}
+
+// Handle incoming object creation messages
+room.onmessage = (event) => {
+  const data = event.data;
+  
+  if (data.type === 'createObject' && data.clientId !== room.party.client.id) {
+    const position = new CANNON.Vec3(...data.position);
+    const velocity = data.velocity ? new CANNON.Vec3(...data.velocity) : null;
+    let material;
+    
+    switch (data.materialType) {
+      case 'glass':
+        material = glassMaterial;
+        break;
+      case 'rubber':
+        material = rubberMaterial;
+        break;
+      default:
+        material = defaultMaterial;
+    }
+
+    const object = createNetworkedObject(
+      data.objectType,
+      data.params,
+      position,
+      material,
+      velocity
+    );
+    objects.set(data.objectId, object);
+  }
+};
+
 // Create initial objects
-const objects = [];
-
-// Glass spheres
-objects.push(createSphere(0.5, new CANNON.Vec3(2, 10, 0), glassMaterial));
-objects.push(createSphere(0.5, new CANNON.Vec3(-2, 8, 1), glassMaterial));
-
-// Rubber boxes
-objects.push(createBox(
-  { x: 1, y: 1, z: 1 },
-  new CANNON.Vec3(0, 6, 0),
-  rubberMaterial
-));
-
-// Cylinders
-objects.push(createCylinder(0.5, 2, new CANNON.Vec3(1, 4, 2)));
+createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(2, 10, 0), glassMaterial);
+createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(-2, 8, 1), glassMaterial);
+createNetworkedObject('box', { x: 1, y: 1, z: 1 }, new CANNON.Vec3(0, 6, 0), rubberMaterial);
+createNetworkedObject('cylinder', { radius: 0.5, height: 2 }, new CANNON.Vec3(1, 4, 2));
 
 // Click handler to launch spheres
 let raycaster = new THREE.Raycaster();
@@ -182,10 +247,35 @@ window.addEventListener('click', (event) => {
   raycaster.setFromCamera(mouse, camera);
   const launchVelocity = raycaster.ray.direction.multiplyScalar(20);
   
-  const sphere = createSphere(0.3, new CANNON.Vec3(camera.position.x, camera.position.y, camera.position.z));
-  sphere.body.velocity.set(launchVelocity.x, launchVelocity.y, launchVelocity.z);
-  objects.push(sphere);
+  const position = new CANNON.Vec3(camera.position.x, camera.position.y, camera.position.z);
+  createNetworkedObject(
+    'sphere',
+    { radius: 0.3 },
+    position,
+    defaultMaterial,
+    new CANNON.Vec3(launchVelocity.x, launchVelocity.y, launchVelocity.z)
+  );
 });
+
+// Update players list
+function updatePlayersList() {
+  const playersDiv = document.getElementById('players');
+  playersDiv.innerHTML = '';
+  
+  for (const clientId in room.party.peers) {
+    const { username, avatarUrl } = room.party.peers[clientId];
+    const playerDiv = document.createElement('div');
+    playerDiv.className = 'player';
+    playerDiv.innerHTML = `
+      <img src="${avatarUrl}" alt="${username}'s avatar">
+      <span>${username}</span>
+    `;
+    playersDiv.appendChild(playerDiv);
+  }
+}
+
+room.party.subscribe(updatePlayersList);
+updatePlayersList();
 
 // Animation loop
 function animate() {
