@@ -120,18 +120,22 @@ const playerBody = new CANNON.Body({
 playerBody.linearDamping = 0.9;
 world.addBody(playerBody);
 
-// Create player avatar sphere
-function createPlayerAvatar(username, avatarUrl) {
-  const texture = new THREE.TextureLoader().load(avatarUrl);
-  const material = new THREE.MeshBasicMaterial({ map: texture });
-  const geometry = new THREE.SphereGeometry(playerRadius, 32, 32);
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.castShadow = true;
-  scene.add(mesh);
-  return mesh;
-}
+// Contact with ground detection
+playerBody.addEventListener('collide', (event) => {
+  const contact = event.contact;
+  const normalDotUp = contact.ni.dot(new CANNON.Vec3(0, 1, 0));
+  
+  if (normalDotUp > 0.5) { // Check if the collision normal is pointing upward
+    moveState.canJump = true;
+  }
+});
 
-playerObject = createPlayerAvatar("Player", "https://example.com/avatar.png");
+// Initialize camera direction
+const cameraDirection = new THREE.Vector3();
+let yawObject = new THREE.Object3D();
+let pitchObject = new THREE.Object3D();
+yawObject.add(pitchObject);
+pitchObject.add(camera);
 
 // Player controls
 document.addEventListener('keydown', (e) => {
@@ -142,7 +146,7 @@ document.addEventListener('keydown', (e) => {
     case 'KeyD': moveState.right = true; break;
     case 'Space': 
       if (moveState.canJump) {
-        playerBody.velocity.y = 5;
+        playerBody.velocity.y = 7;
         moveState.canJump = false;
       }
       break;
@@ -159,17 +163,85 @@ document.addEventListener('keyup', (e) => {
 });
 
 // Mouse look controls
+const PI_2 = Math.PI / 2;
 document.addEventListener('mousemove', (e) => {
   if (document.pointerLockElement === renderer.domElement) {
-    camera.rotation.y -= e.movementX * 0.002;
-    camera.rotation.x -= e.movementY * 0.002;
-    camera.rotation.x = Math.max(-Math.PI/2, Math.min(Math.PI/2, camera.rotation.x));
+    yawObject.rotation.y -= e.movementX * 0.002;
+    pitchObject.rotation.x -= e.movementY * 0.002;
+    pitchObject.rotation.x = Math.max(-PI_2, Math.min(PI_2, pitchObject.rotation.x));
   }
 });
 
 renderer.domElement.addEventListener('click', () => {
   renderer.domElement.requestPointerLock();
 });
+
+function createPlayerAvatar(username, avatarUrl) {
+  const texture = new THREE.TextureLoader().load(avatarUrl);
+  const material = new THREE.MeshBasicMaterial({ map: texture });
+  const geometry = new THREE.SphereGeometry(playerRadius, 32, 32);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  scene.add(mesh);
+  return mesh;
+}
+
+playerObject = createPlayerAvatar("Player", "https://example.com/avatar.png");
+
+function updatePlayerPosition() {
+  // Get camera direction
+  const cameraDirection = new THREE.Vector3();
+  camera.getWorldDirection(cameraDirection);
+  cameraDirection.y = 0; // Keep movement on XZ plane
+  cameraDirection.normalize();
+
+  // Calculate right vector
+  const rightVector = new THREE.Vector3();
+  rightVector.crossVectors(cameraDirection, new THREE.Vector3(0, 1, 0));
+
+  // Reset velocity
+  const velocity = new THREE.Vector3();
+
+  // Add movement based on key states
+  if (moveState.forward) {
+    velocity.add(cameraDirection);
+  }
+  if (moveState.backward) {
+    velocity.sub(cameraDirection);
+  }
+  if (moveState.right) {
+    velocity.add(rightVector);
+  }
+  if (moveState.left) {
+    velocity.sub(rightVector);
+  }
+
+  // Normalize and scale velocity
+  if (velocity.length() > 0) {
+    velocity.normalize();
+    velocity.multiplyScalar(playerSpeed);
+  }
+
+  // Apply velocity to physics body
+  playerBody.velocity.x = velocity.x;
+  playerBody.velocity.z = velocity.z;
+
+  // Update camera position to follow player
+  yawObject.position.copy(playerBody.position);
+  yawObject.position.y += playerHeight;
+
+  // Update player mesh position
+  if (playerObject) {
+    playerObject.position.copy(playerBody.position);
+  }
+
+  // Broadcast player position
+  room.send({
+    type: 'playerMove',
+    position: playerBody.position.toArray(),
+    rotation: yawObject.rotation.y
+  });
+}
 
 // Object creation functions
 function createSphere(radius, position, material = defaultMaterial) {
@@ -242,45 +314,6 @@ let initialized = false;
 
 // Connected players management
 const connectedPlayers = new Map();
-
-function updatePlayerPosition() {
-  const direction = new THREE.Vector3();
-  const rotation = camera.rotation.y;
-
-  if (moveState.forward) {
-    direction.z -= Math.cos(rotation);
-    direction.x -= Math.sin(rotation);
-  }
-  if (moveState.backward) {
-    direction.z += Math.cos(rotation);
-    direction.x += Math.sin(rotation);
-  }
-  if (moveState.left) {
-    direction.x -= Math.cos(rotation);
-    direction.z += Math.sin(rotation);
-  }
-  if (moveState.right) {
-    direction.x += Math.cos(rotation);
-    direction.z -= Math.sin(rotation);
-  }
-
-  direction.normalize();
-  direction.multiplyScalar(playerSpeed);
-
-  playerBody.velocity.x = direction.x;
-  playerBody.velocity.z = direction.z;
-
-  // Update camera position to follow player
-  camera.position.copy(playerBody.position);
-  camera.position.y += playerHeight;
-
-  // Broadcast player position
-  room.send({
-    type: 'playerMove',
-    position: playerBody.position.toArray(),
-    rotation: camera.rotation.y
-  });
-}
 
 // Determine if this client is the host (first to connect)
 room.party.subscribe((peers) => {
