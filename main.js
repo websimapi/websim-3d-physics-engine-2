@@ -160,9 +160,37 @@ function createCylinder(radius, height, position) {
 // Multiplayer object management
 const objects = new Map(); 
 let nextObjectId = 0;
+let isHost = false;
+let initialized = false;
+
+// Determine if this client is the host (first to connect)
+room.party.subscribe((peers) => {
+  if (!initialized) {
+    const sortedPeers = Object.entries(peers)
+      .sort((a, b) => a[1].connectedAt - b[1].connectedAt);
+    isHost = sortedPeers[0][0] === room.party.client.id;
+    
+    if (isHost) {
+      console.log('I am the host');
+      createInitialObjects();
+    } else {
+      console.log('I am a client');
+      // Request initial state from host
+      room.send({
+        type: 'requestInitialState',
+        clientId: room.party.client.id
+      });
+    }
+    initialized = true;
+  }
+  updatePlayersList();
+});
 
 // Function to create a new physics object and broadcast it
-function createNetworkedObject(type, params, position, material, velocity) {
+function createNetworkedObject(type, params, position, material, velocity, fromSync = false) {
+  // Only allow object creation from the host or if it's being synced
+  if (!isHost && !fromSync) return;
+
   const objectId = `${room.party.client.id}_${nextObjectId++}`;
   
   let object;
@@ -184,57 +212,123 @@ function createNetworkedObject(type, params, position, material, velocity) {
 
   objects.set(objectId, object);
 
-  // Broadcast object creation
-  room.send({
-    type: 'createObject',
-    objectId,
-    objectType: type,
-    params,
-    position: position.toArray(),
-    materialType: material?.name || 'default',
-    velocity: velocity?.toArray(),
-    username: room.party.client.username
-  });
+  // Only broadcast if we're the host and it's not from a sync
+  if (isHost && !fromSync) {
+    room.send({
+      type: 'createObject',
+      objectId,
+      objectType: type,
+      params,
+      position: position.toArray(),
+      materialType: material?.name || 'default',
+      velocity: velocity?.toArray(),
+      username: room.party.client.username
+    });
+  }
 
   return object;
 }
 
-// Handle incoming object creation messages
+function createInitialObjects() {
+  // Only host creates initial objects
+  if (!isHost) return;
+  
+  createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(2, 10, 0), glassMaterial);
+  createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(-2, 8, 1), glassMaterial);
+  createNetworkedObject('box', { x: 1, y: 1, z: 1 }, new CANNON.Vec3(0, 6, 0), rubberMaterial);
+  createNetworkedObject('cylinder', { radius: 0.5, height: 2 }, new CANNON.Vec3(1, 4, 2));
+}
+
+// Handle incoming messages
 room.onmessage = (event) => {
   const data = event.data;
   
-  if (data.type === 'createObject' && data.clientId !== room.party.client.id) {
-    const position = new CANNON.Vec3(...data.position);
-    const velocity = data.velocity ? new CANNON.Vec3(...data.velocity) : null;
-    let material;
-    
-    switch (data.materialType) {
-      case 'glass':
-        material = glassMaterial;
-        break;
-      case 'rubber':
-        material = rubberMaterial;
-        break;
-      default:
-        material = defaultMaterial;
-    }
+  switch (data.type) {
+    case 'requestInitialState':
+      if (isHost) {
+        // Send current state to new client
+        const stateObjects = Array.from(objects.entries()).map(([id, obj]) => ({
+          objectId: id,
+          objectType: obj.mesh.geometry.type.includes('Sphere') ? 'sphere' :
+                     obj.mesh.geometry.type.includes('Box') ? 'box' : 'cylinder',
+          params: obj.mesh.geometry.type.includes('Sphere') ? 
+                 { radius: obj.mesh.geometry.parameters.radius } :
+                 obj.mesh.geometry.type.includes('Box') ?
+                 { x: obj.mesh.geometry.parameters.width,
+                   y: obj.mesh.geometry.parameters.height,
+                   z: obj.mesh.geometry.parameters.depth } :
+                 { radius: obj.mesh.geometry.parameters.radiusTop,
+                   height: obj.mesh.geometry.parameters.height },
+          position: obj.body.position.toArray(),
+          materialType: obj.body.material?.name || 'default',
+          velocity: obj.body.velocity.toArray()
+        }));
 
-    const object = createNetworkedObject(
-      data.objectType,
-      data.params,
-      position,
-      material,
-      velocity
-    );
-    objects.set(data.objectId, object);
+        room.send({
+          type: 'initialState',
+          objects: stateObjects,
+          targetClientId: data.clientId
+        });
+      }
+      break;
+
+    case 'initialState':
+      if (data.targetClientId === room.party.client.id) {
+        // Clear any existing objects
+        objects.forEach(obj => {
+          scene.remove(obj.mesh);
+          world.removeBody(obj.body);
+        });
+        objects.clear();
+
+        // Create all objects from initial state
+        data.objects.forEach(obj => {
+          const position = new CANNON.Vec3(...obj.position);
+          const velocity = new CANNON.Vec3(...obj.velocity);
+          let material;
+          
+          switch (obj.materialType) {
+            case 'glass': material = glassMaterial; break;
+            case 'rubber': material = rubberMaterial; break;
+            default: material = defaultMaterial;
+          }
+
+          createNetworkedObject(
+            obj.objectType,
+            obj.params,
+            position,
+            material,
+            velocity,
+            true // fromSync = true
+          );
+        });
+      }
+      break;
+
+    case 'createObject':
+      if (data.clientId !== room.party.client.id) {
+        const position = new CANNON.Vec3(...data.position);
+        const velocity = data.velocity ? new CANNON.Vec3(...data.velocity) : null;
+        let material;
+        
+        switch (data.materialType) {
+          case 'glass': material = glassMaterial; break;
+          case 'rubber': material = rubberMaterial; break;
+          default: material = defaultMaterial;
+        }
+
+        createNetworkedObject(
+          data.objectType,
+          data.params,
+          position,
+          material,
+          velocity,
+          true // fromSync = true
+        );
+      }
+      break;
   }
 };
-
-// Create initial objects
-createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(2, 10, 0), glassMaterial);
-createNetworkedObject('sphere', { radius: 0.5 }, new CANNON.Vec3(-2, 8, 1), glassMaterial);
-createNetworkedObject('box', { x: 1, y: 1, z: 1 }, new CANNON.Vec3(0, 6, 0), rubberMaterial);
-createNetworkedObject('cylinder', { radius: 0.5, height: 2 }, new CANNON.Vec3(1, 4, 2));
 
 // Click handler to launch spheres
 let raycaster = new THREE.Raycaster();
@@ -273,9 +367,6 @@ function updatePlayersList() {
     playersDiv.appendChild(playerDiv);
   }
 }
-
-room.party.subscribe(updatePlayersList);
-updatePlayersList();
 
 // Animation loop
 function animate() {
