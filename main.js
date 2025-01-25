@@ -14,7 +14,7 @@ const camera = new THREE.PerspectiveCamera(
   0.1,
   1000
 );
-camera.position.set(0, 5, 15);
+camera.position.set(0, 2, 5);
 
 const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('canvas'), antialias: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -94,6 +94,83 @@ createWall(new CANNON.Vec3(0, 0, -25), [0, 0, 0]);
 createWall(new CANNON.Vec3(-25, 0, 0), [0, Math.PI / 2, 0]);
 createWall(new CANNON.Vec3(25, 0, 0), [0, -Math.PI / 2, 0]);
 
+// Player movement
+const moveState = {
+  forward: false,
+  backward: false,
+  left: false,
+  right: false,
+  velocity: new THREE.Vector3(),
+  canJump: false
+};
+
+const playerSpeed = 5;
+let playerObject;
+const playerHeight = 2;
+const playerRadius = 0.5;
+
+// Player physics body
+const playerShape = new CANNON.Sphere(playerRadius);
+const playerBody = new CANNON.Body({
+  mass: 5,
+  shape: playerShape,
+  position: new CANNON.Vec3(0, playerHeight, 0),
+  material: defaultMaterial
+});
+playerBody.linearDamping = 0.9;
+world.addBody(playerBody);
+
+// Create player avatar sphere
+function createPlayerAvatar(username, avatarUrl) {
+  const texture = new THREE.TextureLoader().load(avatarUrl);
+  const material = new THREE.MeshBasicMaterial({ map: texture });
+  const geometry = new THREE.SphereGeometry(playerRadius, 32, 32);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  scene.add(mesh);
+  return mesh;
+}
+
+playerObject = createPlayerAvatar("Player", "https://example.com/avatar.png");
+
+// Player controls
+document.addEventListener('keydown', (e) => {
+  switch(e.code) {
+    case 'KeyW': moveState.forward = true; break;
+    case 'KeyS': moveState.backward = true; break;
+    case 'KeyA': moveState.left = true; break;
+    case 'KeyD': moveState.right = true; break;
+    case 'Space': 
+      if (moveState.canJump) {
+        playerBody.velocity.y = 5;
+        moveState.canJump = false;
+      }
+      break;
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  switch(e.code) {
+    case 'KeyW': moveState.forward = false; break;
+    case 'KeyS': moveState.backward = false; break;
+    case 'KeyA': moveState.left = false; break;
+    case 'KeyD': moveState.right = false; break;
+  }
+});
+
+// Mouse look controls
+document.addEventListener('mousemove', (e) => {
+  if (document.pointerLockElement === renderer.domElement) {
+    camera.rotation.y -= e.movementX * 0.002;
+    camera.rotation.x -= e.movementY * 0.002;
+    camera.rotation.x = Math.max(-Math.PI/2, Math.min(Math.PI/2, camera.rotation.x));
+  }
+});
+
+renderer.domElement.addEventListener('click', () => {
+  renderer.domElement.requestPointerLock();
+});
+
 // Object creation functions
 function createSphere(radius, position, material = defaultMaterial) {
   const sphereGeometry = new THREE.SphereGeometry(radius);
@@ -163,6 +240,48 @@ let nextObjectId = 0;
 let isHost = false;
 let initialized = false;
 
+// Connected players management
+const connectedPlayers = new Map();
+
+function updatePlayerPosition() {
+  const direction = new THREE.Vector3();
+  const rotation = camera.rotation.y;
+
+  if (moveState.forward) {
+    direction.z -= Math.cos(rotation);
+    direction.x -= Math.sin(rotation);
+  }
+  if (moveState.backward) {
+    direction.z += Math.cos(rotation);
+    direction.x += Math.sin(rotation);
+  }
+  if (moveState.left) {
+    direction.x -= Math.cos(rotation);
+    direction.z += Math.sin(rotation);
+  }
+  if (moveState.right) {
+    direction.x += Math.cos(rotation);
+    direction.z -= Math.sin(rotation);
+  }
+
+  direction.normalize();
+  direction.multiplyScalar(playerSpeed);
+
+  playerBody.velocity.x = direction.x;
+  playerBody.velocity.z = direction.z;
+
+  // Update camera position to follow player
+  camera.position.copy(playerBody.position);
+  camera.position.y += playerHeight;
+
+  // Broadcast player position
+  room.send({
+    type: 'playerMove',
+    position: playerBody.position.toArray(),
+    rotation: camera.rotation.y
+  });
+}
+
 // Determine if this client is the host (first to connect)
 room.party.subscribe((peers) => {
   if (!initialized) {
@@ -183,6 +302,24 @@ room.party.subscribe((peers) => {
     }
     initialized = true;
   }
+
+  // Remove disconnected players
+  for (const [clientId, player] of connectedPlayers) {
+    if (!peers[clientId]) {
+      scene.remove(player.mesh);
+      connectedPlayers.delete(clientId);
+    }
+  }
+
+  // Add new players
+  for (const clientId in peers) {
+    if (!connectedPlayers.has(clientId) && clientId !== room.party.client.id) {
+      const { username, avatarUrl } = peers[clientId];
+      const playerMesh = createPlayerAvatar(username, avatarUrl);
+      connectedPlayers.set(clientId, { mesh: playerMesh });
+    }
+  }
+
   updatePlayersList();
 });
 
@@ -327,6 +464,16 @@ room.onmessage = (event) => {
         );
       }
       break;
+
+    case 'playerMove':
+      if (data.clientId !== room.party.client.id) {
+        const player = connectedPlayers.get(data.clientId);
+        if (player) {
+          player.mesh.position.copy(new THREE.Vector3(...data.position));
+          player.mesh.rotation.y = data.rotation;
+        }
+      }
+      break;
   }
 };
 
@@ -368,16 +515,21 @@ function updatePlayersList() {
   }
 }
 
-// Animation loop
+// Modified animation loop
 function animate() {
   requestAnimationFrame(animate);
-  world.step(1 / 60);
-
+  
+  world.step(1/60);
+  
+  // Update player movement
+  updatePlayerPosition();
+  
+  // Update physics objects
   objects.forEach(({ mesh, body }) => {
     mesh.position.copy(body.position);
     mesh.quaternion.copy(body.quaternion);
   });
-
+  
   renderer.render(scene, camera);
 }
 
